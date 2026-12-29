@@ -204,7 +204,7 @@ describe('React Native tracker — attribution', () => {
     rn.__reset()
     const calls = mockFetch()
     const { t } = await start()
-    await t.setInstallReferrer('utm_source=google-play&utm_medium=organic')
+    await t.setInstallReferrer('utm_source=facebook&utm_medium=cpc')
     t.trackScreenView('/cart')
     t.send('ADD_TO_CART')
     await t._flush()
@@ -229,25 +229,25 @@ describe('React Native tracker — attribution', () => {
     rn.__reset()
     const calls = mockFetch()
     const { t } = await start()
-    await t.setInstallReferrer('utm_source=google-play&utm_medium=organic')
+    await t.setInstallReferrer('utm_source=facebook&utm_medium=cpc')
     await t._flush()
 
     const attributed = calls.events().find(e => e.event === 'INSTALL_ATTRIBUTED')
     assert.ok(attributed, 'no INSTALL_ATTRIBUTED')
     // The dashboard renders this event by reading data.utm_source directly, so
     // normalising here would blank the source in every journey view.
-    assert.equal(attributed.data.utm_source, 'google-play')
-    assert.equal(attributed.data.utm_medium, 'organic')
+    assert.equal(attributed.data.utm_source, 'facebook')
+    assert.equal(attributed.data.utm_medium, 'cpc')
 
     // Two /attribute calls is correct, not a duplicate: the auto-read on first
     // open fires an empty probabilistic ping, and a manual referrer arriving
-    // afterwards is strictly better information. The backend returns the cached
-    // attribution once a device has one, so the second call cannot overwrite.
+    // afterwards is strictly better information, so the backend lets it replace an
+    // organic or guessed answer (and nothing stronger).
     const attempts = calls.to('/attribute/')
     assert.equal(attempts.length, 2)
     assert.equal(attempts[0].body.installReferrer, '')
     assert.equal(attempts[1].body.installReferrer,
-      'utm_source=google-play&utm_medium=organic')
+      'utm_source=facebook&utm_medium=cpc')
   })
 
   test('a real referrer is never sent twice', async () => {
@@ -276,6 +276,102 @@ describe('React Native tracker — attribution', () => {
     await t._flush()
     assert.equal(calls.to('/attribute/')[0].body.installReferrer,
       'utm_source=google-play&nohmo_click=abc')
+  })
+})
+
+describe('React Native tracker — attribution is owed until the server answers', () => {
+  const PAID = 'utm_source=meta&nohmo_click=c1'
+  const native = (fn) => { rn.NativeModules.NohmoInstallReferrer = { getReferrer: fn } }
+  const settle = () => new Promise(r => setTimeout(r, 10))
+
+  test('an install opened offline is attributed on the next launch', async () => {
+    rn.__reset()
+    let reads = 0
+    native(async () => { reads++; return PAID })
+    global.fetch = async () => { throw new Error('offline') }
+    const { storage } = await start()
+
+    const calls = mockFetch()
+    await start({}, storage)
+    await settle()
+    assert.equal(calls.to('/attribute/')[0].body.installReferrer, PAID)
+    assert.equal(reads, 1, 'the iOS pasteboard token is consumed by the first read')
+
+    const later = mockFetch()
+    await start({}, storage)
+    await settle()
+    assert.equal(later.to('/attribute/').length, 0, 'answered, so nothing is owed')
+  })
+
+  test('coming back online in the same session is enough', async () => {
+    rn.__reset()
+    native(async () => PAID)
+    global.fetch = async () => { throw new Error('offline') }
+    const { t } = await start()
+    const calls = mockFetch()
+    t.attributionLastTry = 0 // the 30s spacing has passed
+    await t._flush()
+    await settle()
+    assert.equal(calls.to('/attribute/')[0].body.installReferrer, PAID)
+  })
+
+  test('a 404 because identify never landed is retried', async () => {
+    rn.__reset()
+    native(async () => PAID)
+    mockFetch({ statusFor: u => (u.includes('/attribute/') ? 404 : 200) })
+    const { storage } = await start()
+    const calls = mockFetch()
+    await start({}, storage)
+    await settle()
+    assert.equal(calls.to('/attribute/').length, 1)
+  })
+
+  test('Play not answering is asked again; Play saying "none" is not', async () => {
+    rn.__reset()
+    native(async () => null)
+    mockFetch()
+    const { storage } = await start()
+    native(async () => PAID)
+    const calls = mockFetch()
+    await start({}, storage)
+    await settle()
+    assert.equal(calls.to('/attribute/')[0].body.installReferrer, PAID)
+
+    let reads = 0
+    native(async () => { reads++; return '' })
+    const { storage: other } = await start()
+    await start({}, other)
+    await settle()
+    assert.equal(reads, 1)
+  })
+
+  test('a Play that never answers is given up on', async () => {
+    rn.__reset()
+    let reads = 0
+    native(async () => { reads++; return null })
+    mockFetch()
+    const storage = memStorage()
+    for (let i = 0; i < 5; i++) { await start({}, storage); await settle() }
+    assert.equal(reads, 3)
+  })
+
+  test('an app that upgrades to this SDK does not attribute an old install', async () => {
+    rn.__reset()
+    native(async () => PAID)
+    const calls = mockFetch()
+    await start({}, memStorage({ '@nohmo_did': 'did_old', '@nohmo_first': '1' }))
+    await settle()
+    assert.equal(calls.to('/attribute/').length, 0)
+  })
+
+  test('an organic Play install is not announced as attributed', async () => {
+    rn.__reset()
+    native(async () => 'utm_source=google-play&utm_medium=organic')
+    const calls = mockFetch()
+    const { t } = await start()
+    await t._flush()
+    assert.equal(calls.events().filter(e => e.event === 'INSTALL_ATTRIBUTED').length, 0)
+    assert.equal(calls.to('/attribute/').length, 1, 'the backend still records it as organic')
   })
 })
 

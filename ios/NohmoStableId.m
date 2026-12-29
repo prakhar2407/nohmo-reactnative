@@ -62,6 +62,12 @@ RCT_EXPORT_METHOD(getStableId:(RCTPromiseResolveBlock)resolve
       resolve(existing);
       return;
     }
+  } else if (readStatus != errSecSuccess && readStatus != errSecItemNotFound) {
+    // Unreadable is not absent: before the first unlock after a reboot, a push can launch
+    // the app with the Keychain still locked. Regenerating here deleted the real identity,
+    // so the next reinstall counted as a new install. Send none; the next launch reads it.
+    resolve(@"");
+    return;
   }
 
   NSString *fresh = [[NSUUID UUID] UUIDString];

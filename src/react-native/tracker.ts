@@ -67,7 +67,28 @@ const KEYS = {
   // (cold start, cold network, highest chance the user bounces), so the loss landed
   // squarely on installs.
   queue:        '@nohmo_queue',
+  // Install attribution the server has not answered yet. See PendingAttribution.
+  attribution:  '@nohmo_attr_pending',
 }
+
+/**
+ * Install attribution still owed to the server, kept on disk until it answers.
+ *
+ * Attribution used to be one unretried request on first open. Offline at that moment, or
+ * identify failing (which makes /attribute/ answer 404), and the install was never
+ * attributed: the first-open flag was already set, so nothing ever tried again.
+ */
+interface PendingAttribution {
+  /** What the native module gave us; '' = it had nothing, null = could not be read yet. */
+  referrer: string | null
+  /** How many launches have tried to read it. */
+  reads: number
+  /** First open, for giving up eventually. */
+  ts: number
+}
+const MAX_REFERRER_READS = 3
+const ATTRIBUTION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+const ATTRIBUTION_RETRY_MS = 30_000
 
 // Cap on events held in persistent storage. Bounds how much a long offline stretch can
 // write; the newest are kept, since an ancient un-flushed event is the least useful.
@@ -164,6 +185,16 @@ function parseDeepLinkValue(url: string | null): string {
   }
 }
 
+/**
+ * Google Play fills the referrer in even when nobody referred the user. Reporting that as
+ * INSTALL_ATTRIBUTED put a "google-play" campaign on every organic install's journey.
+ */
+function isOrganicReferrer(raw: Record<string, string>): boolean {
+  const source = (raw.utm_source ?? '').toLowerCase()
+  return (raw.utm_medium ?? '').toLowerCase() === 'organic'
+    && (source === '' || source === 'google' || source === 'google-play')
+}
+
 type PartialEvent = Omit<NohmoRNEvent, 'deviceId'>
 
 export class NohmoRNTracker {
@@ -208,10 +239,10 @@ export class NohmoRNTracker {
   private destroyed = false
   private persistTimer: ReturnType<typeof setTimeout> | null = null
   private deepLinkUtm: Record<string, string> = {}
-  private installAttrAttempted = false
-  // Distinct from installAttrAttempted: that one is set even when the auto-read
-  // found nothing, to stop the empty probabilistic ping repeating. This one only
-  // becomes true once a real referrer string has been forwarded.
+  private pendingAttribution: PendingAttribution | null = null
+  private attributionInFlight = false
+  private attributionLastTry = 0
+  // Only true once a real referrer string has been forwarded, not merely looked for.
   private installReferrerSent = false
   // Whether we have actually been backgrounded. Without this, the 'active'
   // AppState event that fires right after launch is treated as a return from
@@ -264,7 +295,7 @@ export class NohmoRNTracker {
     this.initStarted = true
     try {
       // Read persisted IDs
-      const [storedDeviceId, storedUserId, firstOpenDone, initialUrl, storedCrash, storedQueue, storedLinkedUserId] = await Promise.all([
+      const [storedDeviceId, storedUserId, firstOpenDone, initialUrl, storedCrash, storedQueue, storedLinkedUserId, storedAttribution] = await Promise.all([
         this.storage.getItem(KEYS.deviceId),
         this.storage.getItem(KEYS.userId),
         this.storage.getItem(KEYS.firstOpen),
@@ -272,6 +303,7 @@ export class NohmoRNTracker {
         this.storage.getItem(KEYS.pendingCrash),
         this.storage.getItem(KEYS.queue),
         this.storage.getItem(KEYS.linkedUserId),
+        this.storage.getItem(KEYS.attribution),
       ])
 
       // Events that outlived a previous process. Restored first so they keep their
@@ -423,6 +455,8 @@ export class NohmoRNTracker {
           osVersion: String(Platform.Version),
         })
         await this._persistQueue()
+        // Same rule for attribution: owed on disk before the flag says we are done.
+        await this._saveAttribution({ referrer: null, reads: 0, ts: Date.now() })
         await this.storage.setItem(KEYS.firstOpen, '1')
 
         // Attempt attribution on all platforms:
@@ -430,6 +464,13 @@ export class NohmoRNTracker {
         //   iOS     — reads pasteboard token written by the Nohmo click-link page (deterministic)
         //   Both    — fall back to a backend attribution ping for probabilistic IP matching
         await this._autoReadInstallReferrer()
+      } else if (storedAttribution) {
+        // An earlier launch could not finish this. Not awaited: a retry must not hold up
+        // startup for somebody who has already been using the app.
+        try {
+          this.pendingAttribution = JSON.parse(storedAttribution) as PendingAttribution
+          void this._autoReadInstallReferrer()
+        } catch { await this._saveAttribution(null) }
       }
 
       // Track open
@@ -640,40 +681,71 @@ export class NohmoRNTracker {
     if (!this.deviceId) await this.initPromise
     if (!referrerString) return
     // Guard on whether a REAL referrer has already gone out, not on whether the
-    // auto-read merely ran. On first open _autoReadInstallReferrer sets
-    // installAttrAttempted even when it found nothing, which silently swallowed
-    // every manual setInstallReferrer() call on the one launch where install
-    // attribution is still possible. Re-sending is safe: the backend returns the
-    // cached attribution once a device already has one.
+    // auto-read merely ran: on first open that usually finds nothing, and this manual
+    // call may be the only source of the real one.
     if (this.installReferrerSent) return
     this.installReferrerSent = true
-    this.installAttrAttempted = true
 
     // Raw `utm_*` names here, not the normalised ones: this map becomes the
     // INSTALL_ATTRIBUTED body, and the dashboard reads `data.utm_source` off it.
     const parsed = parseRawUtmParams('?' + referrerString)
-    if (Object.keys(parsed).length > 0) {
+    if (Object.keys(parsed).length > 0 && !isOrganicReferrer(parsed)) {
       this.send('INSTALL_ATTRIBUTED', { ...parsed })
       this._log('Install attributed:', parsed)
     }
 
     // Always forward the raw string — backend extracts nohmo_click for deterministic matching
-    // even when the referrer contains no utm_* params. The response carries the
-    // deferred deep-link destination (if the matched click had one).
+    // even when the referrer contains no utm_* params.
+    await this._saveAttribution({
+      referrer: referrerString, reads: 0, ts: this.pendingAttribution?.ts ?? Date.now(),
+    })
+    await this._postAttribution()
+  }
+
+  private async _saveAttribution(next: PendingAttribution | null): Promise<void> {
+    this.pendingAttribution = next
+    await this.storage.setItem(KEYS.attribution, next ? JSON.stringify(next) : '')
+  }
+
+  /**
+   * Send whatever attribution is owed, and forget it only once the server has answered.
+   * Runs on first open, on later launches, and after a successful flush — which is the
+   * moment we learn that a phone that was offline no longer is.
+   */
+  private async _postAttribution(): Promise<void> {
+    const owed = this.pendingAttribution
+    if (!owed || this.attributionInFlight || !this.deviceId) return
+    if (Date.now() - owed.ts > ATTRIBUTION_MAX_AGE_MS) return this._saveAttribution(null)
+
+    this.attributionInFlight = true
+    this.attributionLastTry = Date.now()
     try {
       const res = await fetch(`${this.config.host}${_p.a}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-API-Key': this.config.apiKey },
         body: JSON.stringify({
           deviceId: this.deviceId,
-          installReferrer: referrerString,
+          installReferrer: owed.referrer ?? '',
           platform: Platform.OS,
         }),
       })
+      // Still owed on any refusal: a 404 means identify has not landed yet, 5xx and 429
+      // pass, and a rejected key gets fixed. The age limit above ends the rest.
       if (!this._resOk(res, 'install attribution')) return
+      // A match, even a probabilistic one, can carry a deferred deep-link destination.
       const dlv = (await res.json())?.data?.deepLinkValue
       if (dlv && !this.deepLink) this._resolveDeepLink(dlv, 'deferred')
-    } catch { /* non-critical */ }
+      // referrer null: this was only the IP-matching ping, and the read itself is still
+      // to be retried next launch. Changed: setInstallReferrer ran while we were waiting.
+      if (this.pendingAttribution === owed && owed.referrer !== null) {
+        await this._saveAttribution(null)
+      }
+    } catch (err) {
+      this._log('install attribution failed, will retry:', err)
+    } finally {
+      this.attributionInFlight = false
+    }
+    if (this.pendingAttribution && this.pendingAttribution !== owed) await this._postAttribution()
   }
 
   // Record a resolved destination, persist it, emit a DEEP_LINK event, and notify
@@ -748,37 +820,27 @@ export class NohmoRNTracker {
     // Android: Play Store preserves the referrer query string set by ClickView.
     // iOS: pasteboard token written by the Nohmo click-link interstitial page.
     // Both expose the same NativeModules.NohmoInstallReferrer.getReferrer() API.
-    try {
-      const mod = NativeModules.NohmoInstallReferrer
-      if (mod?.getReferrer) {
-        const referrer: string = await mod.getReferrer()
-        if (referrer) {
-          await this.setInstallReferrer(referrer)
-          return
-        }
-      }
-    } catch { /* native module unavailable */ }
+    const owed = this.pendingAttribution
+    if (!owed) return
+    if (owed.referrer === null) {
+      let referrer: string | null = ''
+      try {
+        const mod = NativeModules.NohmoInstallReferrer
+        // null = Play did not answer in time, as opposed to '' = there is no referrer.
+        if (mod?.getReferrer) referrer = (await mod.getReferrer()) as string | null
+      } catch { referrer = null }
+      // setInstallReferrer() supplied one while we were reading.
+      if (this.pendingAttribution !== owed) return
+      if (referrer) return this.setInstallReferrer(referrer)
 
-    // Fallback: ping the attribution endpoint with no referrer string so the
-    // backend can attempt probabilistic IP matching (covers iOS users who didn't
-    // tap the interstitial button, or any platform without the native module).
-    if (this.installAttrAttempted) return
-    this.installAttrAttempted = true
-    try {
-      const res = await fetch(`${this.config.host}${_p.a}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': this.config.apiKey },
-        body: JSON.stringify({
-          deviceId: this.deviceId,
-          installReferrer: '',
-          platform: Platform.OS,
-        }),
+      const reads = owed.reads + 1
+      await this._saveAttribution({
+        ...owed, reads, referrer: referrer === null && reads < MAX_REFERRER_READS ? null : '',
       })
-      if (!this._resOk(res, 'install attribution')) return
-      // A probabilistic match can still carry a deferred deep-link destination.
-      const dlv = (await res.json())?.data?.deepLinkValue
-      if (dlv && !this.deepLink) this._resolveDeepLink(dlv, 'deferred')
-    } catch { /* non-critical */ }
+    }
+    // With no referrer this still lets the backend attempt probabilistic IP matching
+    // (iOS users who did not tap the interstitial button, or no native module).
+    await this._postAttribution()
   }
 
   async registerPushToken(token: string): Promise<void> {
@@ -1025,6 +1087,10 @@ export class NohmoRNTracker {
       // identify still succeeds.
       if (this._resOk(res, 'event delivery')) this._log(`Flushed ${batch.length} events`)
       await this._persistQueue()   // settled either way — drop them from durable storage
+      if (res.ok && this.pendingAttribution?.referrer != null && !this.destroyed
+          && Date.now() - this.attributionLastTry > ATTRIBUTION_RETRY_MS) {
+        void this._postAttribution()
+      }
     } catch (err) {
       // Re-queue on failure, and persist so the retry survives the process ending.
       this.queue.unshift(...batch)

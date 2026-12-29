@@ -21,7 +21,10 @@ class NohmoInstallReferrerModule(private val reactContext: ReactApplicationConte
         // between the Install Referrer binder-thread callback and the main-thread timeout.
         val settled = AtomicBoolean(false)
 
-        fun settle(value: String) {
+        // null means "could not find out" (the SDK asks again next launch); "" means Play
+        // answered and there is no referrer. Collapsing the two recorded a paid install
+        // as organic for good whenever Play was slow on first open.
+        fun settle(value: String?) {
             if (settled.compareAndSet(false, true)) {
                 promise.resolve(value)
             }
@@ -29,10 +32,10 @@ class NohmoInstallReferrerModule(private val reactContext: ReactApplicationConte
 
         val handler = Handler(Looper.getMainLooper())
 
-        // Safety timeout: settle with empty string after 5 s so init() is never
+        // Safety timeout: settle with null after 5 s so init() is never
         // blocked permanently on emulators, sideloaded APKs, or devices that lack
         // Google Play Services and therefore never fire the referrer callbacks.
-        val timeoutRunnable = Runnable { settle("") }
+        val timeoutRunnable = Runnable { settle(null) }
         handler.postDelayed(timeoutRunnable, 5_000)
 
         try {
@@ -47,17 +50,17 @@ class NohmoInstallReferrerModule(private val reactContext: ReactApplicationConte
                             settle(ref)
                         } catch (e: Exception) {
                             try { client.endConnection() } catch (_: Exception) {}
-                            settle("")
+                            settle(null)
                         }
                     } else {
                         try { client.endConnection() } catch (_: Exception) {}
-                        settle("")
+                        settle(if (responseCode == InstallReferrerClient.InstallReferrerResponse.SERVICE_UNAVAILABLE) null else "")
                     }
                 }
 
                 override fun onInstallReferrerServiceDisconnected() {
                     handler.removeCallbacks(timeoutRunnable)
-                    settle("")
+                    settle(null)
                 }
             })
         } catch (e: Exception) {
