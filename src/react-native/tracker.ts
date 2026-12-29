@@ -244,6 +244,8 @@ export class NohmoRNTracker {
   private attributionLastTry = 0
   // Only true once a real referrer string has been forwarded, not merely looked for.
   private installReferrerSent = false
+  // Whether the server still wants the click id after matching without it (iOS).
+  private needsClickId = true
   // Whether we have actually been backgrounded. Without this, the 'active'
   // AppState event that fires right after launch is treated as a return from
   // background: every cold start minted a second session and a second APP_OPEN,
@@ -461,7 +463,8 @@ export class NohmoRNTracker {
 
         // Attempt attribution on all platforms:
         //   Android — reads Play Store referrer via native module (deterministic)
-        //   iOS     — reads pasteboard token written by the Nohmo click-link page (deterministic)
+        //   iOS     — clipboard token written by the Nohmo click-link page (deterministic),
+        //             read only when it is probably there and the server cannot do without
         //   Both    — fall back to a backend attribution ping for probabilistic IP matching
         await this._autoReadInstallReferrer()
       } else if (storedAttribution) {
@@ -733,7 +736,9 @@ export class NohmoRNTracker {
       // pass, and a rejected key gets fixed. The age limit above ends the rest.
       if (!this._resOk(res, 'install attribution')) return
       // A match, even a probabilistic one, can carry a deferred deep-link destination.
-      const dlv = (await res.json())?.data?.deepLinkValue
+      const data = (await res.json())?.data
+      const dlv = data?.deepLinkValue
+      this.needsClickId = data?.needsClickId !== false
       if (dlv && !this.deepLink) this._resolveDeepLink(dlv, 'deferred')
       // referrer null: this was only the IP-matching ping, and the read itself is still
       // to be retried next launch. Changed: setInstallReferrer ran while we were waiting.
@@ -816,12 +821,43 @@ export class NohmoRNTracker {
     }
   }
 
+  /**
+   * iOS 16+ asks the user for permission when an app reads the clipboard, so the read is
+   * the last resort: skipped when the clipboard holds nothing like our token, and when the
+   * server already recognised the install without it. At most once per install.
+   */
+  private async _attributeIos(owed: PendingAttribution): Promise<void> {
+    const mod = NativeModules.NohmoInstallReferrer
+    let mayHaveToken = false
+    try {
+      mayHaveToken = !!mod?.getReferrer && (!mod.hasClickToken || await Promise.race([
+        mod.hasClickToken() as Promise<boolean>,
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000)),
+      ]))
+    } catch { /* treat as no token */ }
+    // setInstallReferrer() supplied one while we were checking.
+    if (this.pendingAttribution !== owed) return
+
+    // From here the clipboard is never looked at again, even if the app is killed with the
+    // prompt on screen. The IP match stays owed until the server answers.
+    await this._saveAttribution({ ...owed, reads: owed.reads + 1, referrer: '' })
+    this.needsClickId = true      // unless the server says otherwise
+    await this._postAttribution()
+    if (!mayHaveToken || !this.needsClickId || this.installReferrerSent) return
+
+    // Not awaited: the prompt waits for the user, and init() must not wait for the prompt.
+    void (mod.getReferrer() as Promise<string | null>)
+      .then((referrer) => (referrer && !this.destroyed ? this.setInstallReferrer(referrer) : undefined))
+      .catch(() => {})
+  }
+
   private async _autoReadInstallReferrer(): Promise<void> {
     // Android: Play Store preserves the referrer query string set by ClickView.
     // iOS: pasteboard token written by the Nohmo click-link interstitial page.
     // Both expose the same NativeModules.NohmoInstallReferrer.getReferrer() API.
     const owed = this.pendingAttribution
     if (!owed) return
+    if (Platform.OS === 'ios' && owed.referrer === null) return this._attributeIos(owed)
     if (owed.referrer === null) {
       let referrer: string | null = ''
       try {

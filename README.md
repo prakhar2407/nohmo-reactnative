@@ -603,7 +603,7 @@ Nohmo uses the same deterministic attribution mechanism as AppsFlyer and Adjust.
 
 2. **Use the link in your ad.** When a user clicks it, Nohmo records the click and routes them to the correct store:
    - **Android:** redirects to your Play Store URL with the click UUID in the referrer param — Google Play delivers this to the app on first open.
-   - **iOS:** serves a brief interstitial page that writes the click UUID to the system pasteboard, then redirects to your App Store URL — the SDK reads and clears it on first open.
+   - **iOS:** shows a page with your app's icon, name and rating. Its button copies the click UUID to the system pasteboard and opens the App Store — the SDK reads and clears it on first open.
 
 3. **No extra setup needed.** Attribution is built into the Nohmo SDK — the SDK reads the Play Store referrer (Android) or system pasteboard (iOS) automatically on first open and sends it to the backend for matching. **Zero code needed in your app.**
 
@@ -620,7 +620,7 @@ Nohmo uses the same deterministic attribution mechanism as AppsFlyer and Adjust.
 | 4 | IP + platform within 24h | Probabilistic |
 | 5 | No match | Organic |
 
-> **iOS note:** The App Store has no referrer param, so iOS uses the system pasteboard — deterministic when the user taps through the click interstitial — with GAID/IDFA and probabilistic IP matching as fallbacks.
+> **iOS note:** The App Store has no referrer param, so iOS uses the system pasteboard — deterministic when the user taps through the click interstitial — with GAID/IDFA and probabilistic IP matching as fallbacks. iOS 16+ asks the user to allow a pasteboard read, so the SDK does it at most once, and only when the pasteboard probably holds a Nohmo token and the server could not recognise the install without it.
 
 ### Attribution via deep links
 

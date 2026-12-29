@@ -119,6 +119,26 @@ after(() => {
   }
 })
 
+/** An iPhone whose clipboard answers `hasToken`, on a server that answers `needsClickId`. */
+function iphone({ hasToken = true, needsClickId, token = 'nohmo_click=c1', read } = {}) {
+  rn.__reset()
+  rn.Platform.OS = 'ios'
+  const seen = { reads: 0 }
+  rn.NativeModules = { NohmoInstallReferrer: {
+    hasClickToken: async () => hasToken,
+    getReferrer: () => { seen.reads++; return read ? read() : Promise.resolve(token) },
+  } }
+  const calls = mockFetch()
+  const inner = global.fetch
+  global.fetch = async (url, init) => {
+    const res = await inner(url, init)
+    return String(url).includes('/attribute/')
+      ? { ...res, json: async () => ({ success: true, data: { needsClickId } }) } : res
+  }
+  return { calls, seen, sent: () => calls.to('/attribute/').map(c => c.body.installReferrer) }
+}
+const settle = () => new Promise(r => setTimeout(r, 20))
+
 async function start(opts = {}, storage = memStorage()) {
   const t = new NohmoRNTracker({
     projectId: 'proj_t', apiKey: 'pk_t', host: HOST, storage, ...opts,
@@ -1107,5 +1127,51 @@ describe('React Native tracker — session and screen clocks', () => {
       assert.ok(e.data.seconds < 120,
         `Home was credited with ${e.data.seconds}s — the user's time in another app was billed to the screen they left open`)
     }
+  })
+})
+
+describe('React Native tracker — the iOS paste prompt is a last resort', () => {
+  after(() => { rn.Platform.OS = 'android' })
+
+  test('nothing like our token on the clipboard: never read', async () => {
+    const { seen, sent } = iphone({ hasToken: false, needsClickId: true })
+    await start(); await settle()
+    assert.equal(seen.reads, 0)
+    assert.deepEqual(sent(), [''], 'IP matching still runs')
+  })
+
+  test('the server recognised the install: never read', async () => {
+    const { seen, sent } = iphone({ needsClickId: false })
+    await start(); await settle()
+    assert.equal(seen.reads, 0)
+    assert.deepEqual(sent(), [''])
+  })
+
+  test('otherwise it is read once and sent', async () => {
+    const { seen, sent } = iphone({ needsClickId: true })
+    const { storage } = await start(); await settle()
+    assert.deepEqual(sent(), ['', 'nohmo_click=c1'])
+    await start({}, storage); await settle()
+    assert.equal(seen.reads, 1)
+  })
+
+  test('a server that predates needsClickId still gets the id', async () => {
+    const { sent } = iphone({ needsClickId: undefined })
+    await start(); await settle()
+    assert.deepEqual(sent(), ['', 'nohmo_click=c1'])
+  })
+
+  test('init does not wait for the prompt, and an unanswered one is not repeated', async () => {
+    const { seen } = iphone({ needsClickId: true, read: () => new Promise(() => {}) })
+    const { storage } = await start()          // would hang here
+    await start({}, storage); await settle()
+    assert.equal(seen.reads, 1)
+  })
+
+  test('without the native module the IP match still goes out', async () => {
+    const { sent } = iphone({ needsClickId: true })
+    rn.NativeModules = {}
+    await start(); await settle()
+    assert.deepEqual(sent(), [''])
   })
 })

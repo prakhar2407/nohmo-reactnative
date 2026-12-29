@@ -1,11 +1,9 @@
 #import <React/RCTBridgeModule.h>
 #import <UIKit/UIKit.h>
 
-// Reads a Nohmo click token from the system pasteboard.
-// The token is written by the Nohmo click-link interstitial page when the user
-// taps "Open App Store", using navigator.clipboard.writeText('nohmo_click:<uuid>').
-// iOS 14+ shows a brief "App pasted from Safari" banner — this is expected and
-// only happens once on the very first launch after installation.
+// Finds the Nohmo click token on the clipboard. The page behind a Nohmo Link writes
+// "nohmo_click:<uuid> …" there when the user taps through to the App
+// Store; the App Store itself passes nothing on.
 @interface NohmoInstallReferrer : NSObject <RCTBridgeModule>
 @end
 
@@ -13,34 +11,48 @@
 
 RCT_EXPORT_MODULE()
 
+// Whether the clipboard looks like it holds our token. Never prompts.
+RCT_EXPORT_METHOD(hasClickToken:(RCTPromiseResolveBlock)resolve
+                  hasClickTokenRejecter:(RCTPromiseRejectBlock)reject)
+{
+  // iOS 16+ asks the user for permission when an app reads the clipboard, whoever put the
+  // text there. What kind of things it contains can be asked without a prompt. The Nohmo
+  // page writes "nohmo_click:<uuid> https://www.nohmo.in noreply@nohmo.in": a link and an
+  // email address together, which a link or a message the user copied rarely has.
+  // Checked on iOS 26.
+  UIPasteboard *board = [UIPasteboard generalPasteboard];
+  if (@available(iOS 16.0, *)) {
+    NSSet *patterns = [NSSet setWithObjects:UIPasteboardDetectionPatternProbableWebURL,
+                                            UIPasteboardDetectionPatternEmailAddress, nil];
+    [board detectPatternsForPatterns:patterns
+                   completionHandler:^(NSSet<UIPasteboardDetectionPattern> *found, NSError *error) {
+      resolve(@([patterns isSubsetOfSet:found ?: [NSSet set]]));
+    }];
+  } else {
+    // Before iOS 16 a read shows a short banner at most, never a question.
+    resolve(@(board.hasStrings));
+  }
+}
+
+// Reads the token. On iOS 16+ this is what shows the permission prompt.
 RCT_EXPORT_METHOD(getReferrer:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 {
-  dispatch_async(dispatch_get_main_queue(), ^{
-    // hasStrings does NOT trigger the iOS 14+ "App pasted from Safari" privacy
-    // banner — only reading the actual string value does. Bail out early when
-    // the pasteboard is empty so the banner is never shown to users who never
-    // tapped the Nohmo click-link interstitial (i.e. organic installs).
-    if (![UIPasteboard generalPasteboard].hasStrings) {
-      resolve(@"");
-      return;
-    }
-
-    NSString *value = [UIPasteboard generalPasteboard].string;
+  // Not on the main queue: the read blocks until the user answers the prompt, and the
+  // app's first screen would be frozen behind it.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    UIPasteboard *board = [UIPasteboard generalPasteboard];
+    NSString *value = board.hasStrings ? board.string : nil;
     NSString *prefix = @"nohmo_click:";
-    if (value && [value hasPrefix:prefix]) {
-      NSString *clickId = [value substringFromIndex:[prefix length]];
-      // items = @[] fully empties the pasteboard. Setting .string = @"" leaves
-      // an empty-string item that hasStrings would still report as true on the
-      // next launch, causing a spurious banner read.
-      [UIPasteboard generalPasteboard].items = @[];
-      // Return in the same query-string format the Android module uses
-      // so setInstallReferrer / the backend can parse it identically.
-      NSString *referrer = [@"nohmo_click=" stringByAppendingString:clickId];
-      resolve(referrer);
-    } else {
-      resolve(@"");
-    }
+    if (![value hasPrefix:prefix]) { resolve(@""); return; }
+
+    NSString *rest = [value substringFromIndex:prefix.length];
+    NSString *clickId = [rest componentsSeparatedByCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]].firstObject;
+    // items = @[] fully empties the clipboard; .string = @"" would leave an empty item.
+    board.items = @[];
+    // Same query-string shape as the Android referrer.
+    resolve([@"nohmo_click=" stringByAppendingString:clickId]);
   });
 }
 
